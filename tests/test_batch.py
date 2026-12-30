@@ -284,6 +284,44 @@ def test_concurrent_calculations_do_not_clash():
     asyncio.run(run_test())
 
 
+@pytest.mark.parametrize(
+    ("argtype_converter", "arg_type_name"), [(list, "list"), (np.array, "numpy")]
+)
+@pytest.mark.parametrize("group_by", ["with_preprocessing", ["with_preprocessing"]])
+def test_group_by_single_arg_list_and_numpy(argtype_converter, arg_type_name, group_by):
+    calls = []
+
+    @dike.batch(
+        target_batch_size=3,
+        max_waiting_time=0.05,
+        argument_type=arg_type_name,
+        group_by=group_by,
+    )
+    async def f(x, with_preprocessing=True):
+        calls.append((list(x), with_preprocessing))
+        offset = 100 if with_preprocessing else 0
+        return argtype_converter([v + offset for v in x])
+
+    async def run_test():
+        result = await asyncio.wait_for(
+            asyncio.gather(
+                f(argtype_converter([1])),
+                f(argtype_converter([2]), False),
+                f(argtype_converter([3]), True),
+                f(argtype_converter([4]), with_preprocessing=False),
+                f(x=argtype_converter([5]), with_preprocessing=True),
+            ),
+            timeout=1.0,
+        )
+        assert all(isinstance(r, type(argtype_converter([]))) for r in result)
+        assert [list(r) for r in result] == [[101], [2], [103], [4], [105]]
+        assert ([1, 3, 5], True) in calls
+        assert ([2, 4], False) in calls
+        assert len(calls) == 2
+
+    asyncio.run(run_test())
+
+
 def test_no_numpy_available(monkeypatch):
     """Test if without numpy the decorator works normally but refuses to use numpy."""
     monkeypatch.setitem(sys.modules, "numpy", None)
@@ -388,5 +426,269 @@ def test_internal_storage_is_cleaned_also_when_cancelled():
         assert not closure_vars["result_ready_events"]
         assert not closure_vars["call_args_queue"]
         assert not closure_vars["n_rows_in_queue"]
+
+    asyncio.run(run_test())
+
+
+def test_group_by_triggers_full_group_without_waiting_for_other_group():
+    calls = []
+
+    @dike.batch(target_batch_size=2, max_waiting_time=0.05, group_by=["mode"])
+    async def f(x, mode="a"):
+        calls.append((list(x), mode))
+        return [f"{mode}:{v}" for v in x]
+
+    async def run_test():
+        task_b = asyncio.create_task(f([1], mode="b"))
+        # Group "a" reaches target_batch_size=2 immediately while "b" is still waiting
+        result_a = await asyncio.wait_for(
+            asyncio.gather(f([10], mode="a"), f([20], mode="a")),
+            timeout=0.02,
+        )
+        assert result_a == [["a:10"], ["a:20"]]
+        assert calls == [([10, 20], "a")]
+
+        # Group "b" flushes after max_waiting_time
+        result_b = await asyncio.wait_for(task_b, timeout=0.2)
+        assert result_b == ["b:1"]
+        assert calls == [([10, 20], "a"), ([1], "b")]
+
+    asyncio.run(run_test())
+
+
+def test_group_by_multiple_args_and_positions():
+    calls = []
+
+    @dike.batch(target_batch_size=2, max_waiting_time=0.05, group_by=("prefix", "scale"))
+    async def f(prefix, x, *, scale=1):
+        calls.append((prefix, list(x), scale))
+        return [f"{prefix}:{v * scale}" for v in x]
+
+    async def run_test():
+        result = await asyncio.wait_for(
+            asyncio.gather(
+                f("p", [1, 2], scale=10),
+                f("p", [3], scale=1),
+                f("q", [4], scale=10),
+                f("p", [5]),
+            ),
+            timeout=1.0,
+        )
+        assert result == [["p:10", "p:20"], ["p:3"], ["q:40"], ["p:5"]]
+        assert ("p", [1, 2], 10) in calls
+        assert ("p", [3, 5], 1) in calls
+        assert ("q", [4], 10) in calls
+
+    asyncio.run(run_test())
+
+
+def test_group_by_unhashable_container_values():
+    calls = []
+
+    @dike.batch(target_batch_size=2, max_waiting_time=0.05, group_by="options")
+    async def f(x, options):
+        calls.append((list(x), options))
+        if isinstance(options, dict):
+            factor = options["factor"]
+        else:
+            factor = len(options[0]) + len(options[1])
+        return [v * factor for v in x]
+
+    class UnhashableObj:
+        __hash__ = None
+
+    async def run_test():
+        result = await asyncio.wait_for(
+            asyncio.gather(
+                f([1], {"factor": 2, "tags": ["a", "b"]}),
+                f([2], {"factor": 3, "tags": ["a", "b"]}),
+                f([3], {"tags": ["a", "b"], "factor": 2}),
+                f([4], ([1], {1, 2})),
+                f([5], ([1], {2, 1})),
+            ),
+            timeout=1.0,
+        )
+        assert result == [[2], [6], [6], [12], [15]]
+        assert len(calls) == 3
+
+        with pytest.raises(TypeError):
+            await f([1], UnhashableObj())
+
+    asyncio.run(run_test())
+
+
+def test_group_by_exception_isolated_to_group():
+    @dike.batch(target_batch_size=2, max_waiting_time=0.05, group_by="fail")
+    async def f(x, fail=False):
+        if fail:
+            raise RuntimeError("group failed")
+        return [v * 2 for v in x]
+
+    async def run_test():
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                f([1], fail=True),
+                f([2], fail=False),
+                f([3], fail=True),
+                f([4], fail=False),
+                return_exceptions=True,
+            ),
+            timeout=1.0,
+        )
+        assert isinstance(results[0], RuntimeError)
+        assert results[1] == [4]
+        assert isinstance(results[2], RuntimeError)
+        assert results[3] == [8]
+
+    asyncio.run(run_test())
+
+
+def test_group_by_concurrent_calculations_do_not_clash():
+    @dike.batch(target_batch_size=3, max_waiting_time=0.01, group_by="multiplier")
+    async def f(arg, multiplier=1):
+        await asyncio.sleep(random.random() / 100.0)
+        return [x * multiplier for x in arg]
+
+    async def do_n_calculations(n):
+        for _ in range(n):
+            number = random.randint(0, 2**20)
+            multiplier = random.choice([1, 2, 3])
+            result = await f([number], multiplier=multiplier)
+            assert result[0] == number * multiplier
+            await asyncio.sleep(random.random() / 10.0)
+
+    async def run_test():
+        await asyncio.gather(*[do_n_calculations(15) for _ in range(5)])
+
+    asyncio.run(run_test())
+
+
+def test_group_by_internal_storage_is_cleaned():
+    @dike.batch(target_batch_size=2, max_waiting_time=0.02, group_by="flag")
+    async def f(x, flag=True):
+        return [v + (10 if flag else 0) for v in x]
+
+    async def run_test():
+        results = await asyncio.gather(
+            f([1], flag=True),
+            f([2], flag=False),
+            f([3], flag=True),
+        )
+        assert results == [[11], [2], [13]]
+
+        closure_vars = inspect.getclosurevars(f).nonlocals
+        assert not closure_vars["results"]
+        assert not closure_vars["num_results_ready"]
+        assert not closure_vars["result_ready_events"]
+        assert not closure_vars["call_args_queue"]
+        assert not closure_vars["n_rows_in_queue"]
+
+    asyncio.run(run_test())
+
+
+def test_group_by_validation_errors():
+    with pytest.raises(ValueError, match="group_by"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by=123)  # type: ignore[arg-type]
+        async def f_bad_type(x, flag=True):
+            return x
+
+    with pytest.raises(ValueError, match="group_by"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by=[123])  # type: ignore[list-item]
+        async def f_bad_item(x, flag=True):
+            return x
+
+    with pytest.raises(ValueError, match="Unknown group_by argument"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by="missing")
+        async def f_missing(x, flag=True):
+            return x
+
+    with pytest.raises(ValueError, match="variadic"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by="args")
+        async def f_varpos(x, *args):
+            return x
+
+    with pytest.raises(ValueError, match="variadic"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by="kwargs")
+        async def f_varkw(x, **kwargs):
+            return x
+
+    with pytest.raises(ValueError, match="batchable"):
+
+        @dike.batch(target_batch_size=2, max_waiting_time=1, group_by="flag")
+        async def f_no_batchable(flag=True):
+            return [flag]
+
+
+def test_group_by_empty_batchable_arg_raises_value_error():
+    @dike.batch(target_batch_size=2, max_waiting_time=0.01, group_by="flag")
+    async def f(x, flag=True):
+        return x
+
+    async def run_test():
+        with pytest.raises(
+            ValueError, match="Function called with empty collections as arguments"
+        ):
+            await f([], flag=True)
+
+        closure_vars = inspect.getclosurevars(f).nonlocals
+        assert not closure_vars["results"]
+        assert not closure_vars["num_results_ready"]
+        assert not closure_vars["result_ready_events"]
+        assert not closure_vars["call_args_queue"]
+        assert not closure_vars["n_rows_in_queue"]
+
+    asyncio.run(run_test())
+
+
+def test_group_by_with_variadic_args():
+    @dike.batch(target_batch_size=3, max_waiting_time=0.05, group_by="flag")
+    async def f(x, *extra, flag=True, **kw):
+        return [
+            (a, b, kw["z"][i], flag)
+            for i, (a, b) in enumerate(zip(x, extra[0]))
+        ]
+
+    @dike.batch(target_batch_size=2, max_waiting_time=0.02, group_by="flag")
+    async def f_varpos_only(*items, flag=True):
+        return [(v, flag) for v in items[0]]
+
+    @dike.batch(target_batch_size=2, max_waiting_time=0.02, group_by="flag")
+    async def f_varkw_only(*, flag=True, **kw):
+        return [(v, flag) for v in kw["vals"]]
+
+    async def run_test():
+        res = await asyncio.wait_for(
+            asyncio.gather(
+                f([1], [10], flag=True, z=["a"]),
+                f([2], [20], flag=True, z=["b"]),
+                f([3], [30], flag=False, z=["c"]),
+                f([4], flag=True, z=["d"]),
+                return_exceptions=True,
+            ),
+            timeout=1.0,
+        )
+        assert res[:3] == [
+            [(1, 10, "a", True)],
+            [(2, 20, "b", True)],
+            [(3, 30, "c", False)],
+        ]
+        assert exceptions_equal(
+            res[3], ValueError("Inconsistent use of positional and keyword arguments")
+        )
+
+        assert await asyncio.gather(
+            f_varpos_only([1], flag=True),
+            f_varpos_only([2], flag=True),
+        ) == [[(1, True)], [(2, True)]]
+
+        assert await asyncio.gather(
+            f_varkw_only(flag=False, vals=[10]),
+            f_varkw_only(flag=False, vals=[20]),
+        ) == [[(10, False)], [(20, False)]]
 
     asyncio.run(run_test())
